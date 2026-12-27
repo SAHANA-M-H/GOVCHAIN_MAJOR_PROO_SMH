@@ -1,0 +1,7 @@
+flask
+flask-socketio
+scikit-learn
+numpy
+werkzeug
+pillow
+opencv-python-headless

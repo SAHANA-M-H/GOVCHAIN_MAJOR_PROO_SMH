@@ -43,7 +43,7 @@ available_contractors = [
 ]
 
 # directory for uploads
-UPLOAD_ROOT = os.path.join(os.path.dirname(__file__), "uploads")
+UPLOAD_ROOT = "/tmp/uploads" if os.environ.get("VERCEL") else os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_ROOT, exist_ok=True)
 ALLOWED_EXT = {"png", "jpg", "jpeg", "gif"}
 
