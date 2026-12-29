@@ -11,6 +11,8 @@ import image as image_module
 import datetime
 from flask_socketio import SocketIO
 import uuid
+import hashlib
+import re
 
 app = Flask(__name__)
 app.secret_key = "supersecretkey"
@@ -1035,326 +1037,419 @@ def handle_topup(project_id, req_id):
     return render_template_string(handle_topup_html, project=project, project_id=project_id, req=req, req_id=req_id, contractor=contractor)
 
 # ---------------------------
-# QUOTATION ROUTES (Contractor submits, Government reviews & compares)
+# QUOTATION PDF TENDER SYSTEM (Upload PDF, SHA-256 Hash, Verify, Accept/Reject)
 # ---------------------------
-@app.route("/quotation/<project_id>", methods=["GET", "POST"])
-def quotation(project_id):
+def sha256_file(file_path):
+    """Compute SHA-256 cryptographic hash of a file on disk."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_valid_pdf_upload(file_storage):
+    """Validate both .pdf extension and %PDF- magic header."""
+    if not file_storage or not file_storage.filename:
+        return False, "Please choose a quotation PDF file to upload."
+    ext = file_storage.filename.rsplit(".", 1)[-1].lower() if "." in file_storage.filename else ""
+    if ext != "pdf":
+        return False, "Only PDF files (.pdf) are accepted for formal quotations."
+    pos = file_storage.stream.tell()
+    header = file_storage.stream.read(5)
+    file_storage.stream.seek(pos)
+    if header != b"%PDF-":
+        return False, "Invalid PDF file. Please upload an authentic PDF document (not a renamed file)."
+    return True, None
+
+
+def find_blockchain_quotation_hash(project_id, quote_id):
+    """Look up the immutable SHA-256 document hash recorded on the blockchain."""
+    for block in blockchain.chain:
+        data = block.data
+        if (
+            isinstance(data, dict)
+            and data.get("action") == "Quotation PDF Uploaded"
+            and data.get("project_id") == project_id
+            and str(data.get("quote_id")) == str(quote_id)
+        ):
+            return data.get("document_sha256")
+    return None
+
+
+def _render_status_card(title, heading, message, color="#fb7185", code=403):
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>{{title}} — GovChain</title>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>
+            body { margin:0; font-family:'Inter', system-ui, -apple-system, sans-serif; background:linear-gradient(135deg,#071033,#081222); color:#e6f6ff; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
+            .card { background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01)); border-radius:14px; padding:28px; box-shadow:0 12px 40px rgba(2,6,23,0.7); text-align:center; max-width:460px; border:1px solid rgba(255,255,255,0.06); }
+            h2 { color:{{color}}; margin-top:0; font-size:20px; }
+            p { color:rgba(230,246,255,0.78); margin:12px 0 20px 0; line-height:1.5; }
+            a { color:#60a5fa; text-decoration:none; font-weight:700; }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h2>{{heading}}</h2>
+            <p>{{message}}</p>
+            <a href="/">← Back to Dashboard</a>
+        </div>
+    </body>
+    </html>
+    """, title=title, heading=heading, message=message, color=color), code
+
+
+def _handle_quotation_submission(selected_project_id=None):
+    """Shared handler for /quotations/upload and /quotation/<project_id>."""
     if "role" not in session:
         return redirect("/login")
     if session.get("role") != "contractor":
-        return render_template_string("""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Unauthorized — GovChain</title>
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>
-                body { margin:0; font-family:'Inter', system-ui, -apple-system, sans-serif; background:linear-gradient(135deg,#071033,#081222); color:#e6f6ff; display:flex; align-items:center; justify-content:center; height:100vh; }
-                .card { background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:14px; padding:28px; box-shadow:0 12px 40px rgba(2,6,23,0.7); text-align:center; max-width:440px; border:1px solid rgba(255,255,255,0.05); }
-                h2 { color:#fb7185; margin-top:0; font-size:20px; }
-                p { color:rgba(230,246,255,0.75); margin:12px 0 20px 0; }
-                a { color:#60a5fa; text-decoration:none; font-weight:700; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2>⛔ Access Denied</h2>
-                <p>Only contractors can submit quotations for a project.</p>
-                <a href="/">← Back to Dashboard</a>
-            </div>
-        </body>
-        </html>
-        """), 403
+        return _render_status_card(
+            "Unauthorized",
+            "⛔ Access Denied",
+            "Only contractors can upload formal quotation PDF documents.",
+            color="#fb7185",
+            code=403
+        )
 
-    project = projects.get(project_id)
-    if not project:
-        return render_template_string("""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Project Not Found — GovChain</title>
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>
-                body { margin:0; font-family:'Inter', system-ui, -apple-system, sans-serif; background:linear-gradient(135deg,#071033,#081222); color:#e6f6ff; display:flex; align-items:center; justify-content:center; height:100vh; }
-                .card { background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:14px; padding:28px; box-shadow:0 12px 40px rgba(2,6,23,0.7); text-align:center; max-width:440px; border:1px solid rgba(255,255,255,0.05); }
-                h2 { color:#fbbf24; margin-top:0; font-size:20px; }
-                p { color:rgba(230,246,255,0.75); margin:12px 0 20px 0; }
-                a { color:#60a5fa; text-decoration:none; font-weight:700; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2>⚠️ Project Not Found</h2>
-                <p>Project with ID <strong>{{project_id}}</strong> does not exist in the system.</p>
-                <a href="/">← Back to Dashboard</a>
-            </div>
-        </body>
-        </html>
-        """, project_id=project_id), 404
+    if selected_project_id and selected_project_id not in projects:
+        return _render_status_card(
+            "Project Not Found",
+            "⚠️ Project Not Found",
+            f"Project with ID {selected_project_id} does not exist in the system.",
+            color="#fbbf24",
+            code=404
+        )
 
-    contractor = contractors.get(project_id)
     error_msg = None
+    success_msg = None
+    active_pid = selected_project_id
 
     if request.method == "POST":
+        pid = (selected_project_id or request.form.get("project_id", "")).strip()
+        active_pid = pid
+        project = projects.get(pid)
         company_name = request.form.get("company_name", "").strip()
+        gstin = request.form.get("gstin", "").strip().upper()
+        quotation_number = request.form.get("quotation_number", "").strip()
+        quotation_date = request.form.get("quotation_date", "").strip()
         validity_period = request.form.get("validity_period", "").strip()
-        terms = request.form.get("terms", "").strip()
-        descriptions = request.form.getlist("description[]")
-        quantities = request.form.getlist("quantity[]")
-        unit_prices = request.form.getlist("unit_price[]")
+        summary = request.form.get("summary", "").strip()
+        pdf_file = request.files.get("quotation_pdf")
 
         try:
             gst_percent = float(request.form.get("gst_percent", 0) or 0)
-            other_charges = float(request.form.get("other_charges", 0) or 0)
-            if gst_percent < 0 or other_charges < 0:
-                raise ValueError("Negative values not allowed")
+            grand_total = float(request.form.get("grand_total", 0) or 0)
+            if gst_percent < 0 or grand_total <= 0:
+                raise ValueError("Invalid numbers")
         except Exception:
-            error_msg = "Invalid GST percentage or other charges."
+            error_msg = "Please enter a valid Grand Total (> 0) and GST % (>= 0)."
 
-        items = []
-        subtotal = 0.0
-        if not error_msg:
-            for desc, qty_raw, price_raw in zip(descriptions, quantities, unit_prices):
-                desc = desc.strip()
-                if not desc and not qty_raw.strip() and not price_raw.strip():
-                    continue
-                try:
-                    qty = float(qty_raw)
-                    unit_price = float(price_raw)
-                    if not desc or qty <= 0 or unit_price < 0:
-                        raise ValueError("Invalid line item")
-                except Exception:
-                    error_msg = "Please enter valid description, quantity (> 0), and unit price (>= 0) for all items."
-                    break
-                line_total = round(qty * unit_price, 2)
-                subtotal = round(subtotal + line_total, 2)
-                items.append({
-                    "description": desc,
-                    "qty": qty,
-                    "unit_price": round(unit_price, 2),
-                    "line_total": line_total
-                })
-
+        if not error_msg and not project:
+            error_msg = "Please select a valid government project."
         if not error_msg and not company_name:
             error_msg = "Contractor / company name is required."
-        if not error_msg and not items:
-            error_msg = "Please add at least one work/material item."
+        if not error_msg and (not gstin or not re.match(r"^[A-Z0-9]{15}$", gstin)):
+            error_msg = "Please enter a valid 15-character GSTIN (e.g., 29ABCDE1234F1Z5)."
+        if not error_msg and not quotation_number:
+            error_msg = "Quotation number is required."
+        if not error_msg and not quotation_date:
+            error_msg = "Quotation date is required."
         if not error_msg and not validity_period:
-            error_msg = "Validity period is required."
+            error_msg = "Quotation validity period is required."
 
         if not error_msg:
-            gst_amount = round(subtotal * (gst_percent / 100.0), 2)
-            total_cost = round(subtotal + gst_amount + other_charges, 2)
-            quote_id = str(int(__import__('time').time() * 1000))
+            ok, pdf_err = is_valid_pdf_upload(pdf_file)
+            if not ok:
+                error_msg = pdf_err
+
+        if not error_msg:
+            quote_id = str(int(__import__("time").time() * 1000))
+            quote_dir = os.path.join(UPLOAD_ROOT, "quotations", pid)
+            os.makedirs(quote_dir, exist_ok=True)
+            original_fn = os.path.basename(pdf_file.filename)
+            stored_fn = secure_filename(f"quote_{quote_id}_{original_fn}")
+            if not stored_fn.lower().endswith(".pdf"):
+                stored_fn += ".pdf"
+            save_path = os.path.join(quote_dir, stored_fn)
+            pdf_file.save(save_path)
+
+            file_size = os.path.getsize(save_path)
+            doc_hash = sha256_file(save_path)
+
             quote = {
                 "id": quote_id,
+                "project_id": pid,
                 "company_name": company_name,
-                "items": items,
-                "subtotal": subtotal,
-                "gst_percent": round(gst_percent, 2),
-                "gst_amount": gst_amount,
-                "other_charges": round(other_charges, 2),
-                "total_cost": total_cost,
+                "gstin": gstin,
+                "quotation_number": quotation_number,
+                "quotation_date": quotation_date,
                 "validity_period": validity_period,
-                "terms": terms or "Standard government procurement terms apply.",
+                "gst_percent": round(gst_percent, 2),
+                "grand_total": round(grand_total, 2),
+                "summary": summary,
+                "pdf_filename": stored_fn,
+                "original_filename": original_fn,
+                "file_size": file_size,
+                "doc_hash": doc_hash,
                 "status": "pending",
                 "submitted_by": "contractor",
-                "ts": datetime.datetime.utcnow().isoformat()
+                "ts": datetime.datetime.utcnow().isoformat(),
+                "reviewed_by": None,
+                "reviewed_at": None,
+                "review_note": ""
             }
-            quotations.setdefault(project_id, []).append(quote)
+            quotations.setdefault(pid, []).append(quote)
 
             blockchain.add_block({
-                "action": "Quotation Submitted",
-                "project_id": project_id,
+                "action": "Quotation PDF Uploaded",
+                "project_id": pid,
                 "quote_id": quote_id,
+                "quotation_number": quotation_number,
                 "company_name": company_name,
-                "items_count": len(items),
-                "subtotal": subtotal,
-                "gst_amount": gst_amount,
-                "other_charges": round(other_charges, 2),
-                "total_cost": total_cost,
-                "validity_period": validity_period
+                "gstin": gstin,
+                "gst_percent": round(gst_percent, 2),
+                "grand_total": round(grand_total, 2),
+                "validity_period": validity_period,
+                "pdf_filename": stored_fn,
+                "document_sha256": doc_hash
             })
             try:
-                socketio.emit('refresh', {'msg': f'Quotation submitted for {project_id} by {company_name}'}, broadcast=True)
+                socketio.emit(
+                    "refresh",
+                    {"msg": f"New quotation PDF uploaded for project {pid} ({quotation_number})"},
+                    broadcast=True
+                )
             except Exception:
                 pass
 
-            return redirect(f"/quotation/{project_id}")
+            return redirect(f"/quotation/{pid}?uploaded={quote_id}")
 
-    project_quotes = quotations.get(project_id, [])
+    uploaded_id = request.args.get("uploaded")
+    if uploaded_id:
+        success_msg = f"Quotation PDF uploaded successfully (Quote #{uploaded_id}) and sealed with SHA-256 on the blockchain!"
+
+    project = projects.get(active_pid) if active_pid else None
+    contractor = contractors.get(active_pid) if active_pid else None
+    project_quotes = quotations.get(active_pid, []) if active_pid else [
+        q for qlist in quotations.values() for q in qlist
+    ]
+    today_iso = datetime.date.today().isoformat()
 
     quotation_html = """
     <!DOCTYPE html>
     <html>
     <head>
-        <title>Submit Quotation — {{project_id}}</title>
+        <title>Upload Quotation PDF — GovChain</title>
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
-            :root{ --bg-a:#071033; --bg-b:#081222; --accent-1:#60a5fa; --accent-2:#7dd3fc; --accent-3:#a78bfa; }
+            :root{ --bg-a:#071033; --bg-b:#081222; --accent-1:#60a5fa; --accent-2:#7dd3fc; }
             *{box-sizing:border-box}
-            body{margin:0;font-family:'Inter', 'Segoe UI', system-ui, -apple-system, Arial; background: linear-gradient(135deg,var(--bg-a), var(--bg-b)); color:#e6f6ff; -webkit-font-smoothing:antialiased; min-height:100vh; display:flex; flex-direction:column;}
-            header{padding:24px;text-align:center;background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);backdrop-filter: blur(6px);}
+            body{margin:0;font-family:'Inter','Segoe UI',system-ui,-apple-system,Arial;background:linear-gradient(135deg,var(--bg-a),var(--bg-b));color:#e6f6ff;min-height:100vh;display:flex;flex-direction:column;}
+            header{padding:24px;text-align:center;background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent);backdrop-filter:blur(6px);}
             header h1{margin:0;font-size:20px;letter-spacing:0.2px}
             header p{margin:6px 0 0 0;color:rgba(230,246,255,0.78)}
-            .container{padding:24px;max-width:960px;margin:0 auto;width:100%;flex:1;}
-            .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:14px;padding:24px;margin-bottom:20px;box-shadow: 0 12px 40px rgba(2,6,23,0.7);border:1px solid rgba(255,255,255,0.05);}
-            .project-summary{display:grid;grid-template-columns:repeat(auto-fit, minmax(150px, 1fr));gap:12px;margin-bottom:20px;padding:14px;background:rgba(255,255,255,0.015);border-radius:10px;border:1px solid rgba(255,255,255,0.04);}
+            .container{padding:24px;max-width:980px;margin:0 auto;width:100%;flex:1;}
+            .card{background:linear-gradient(180deg,rgba(255,255,255,0.025),rgba(255,255,255,0.01));border-radius:14px;padding:24px;margin-bottom:20px;box-shadow:0 12px 40px rgba(2,6,23,0.7);border:1px solid rgba(255,255,255,0.06);}
+            .project-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px;padding:14px;background:rgba(255,255,255,0.02);border-radius:10px;border:1px solid rgba(255,255,255,0.04);}
             .summary-item{font-size:12px;color:rgba(230,246,255,0.65);}
             .summary-item strong{display:block;font-size:15px;color:#fff;margin-top:2px;}
-            .field{margin-bottom:14px;}
+            .checklist{background:rgba(251,191,36,0.07);border:1px solid rgba(251,191,36,0.22);border-radius:12px;padding:14px 16px;margin-bottom:18px;}
+            .checklist h4{margin:0 0 8px 0;font-size:13px;color:#fbbf24;}
+            .checklist-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:4px 14px;font-size:12px;color:rgba(230,246,255,0.85);}
             .grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;}
-            label{font-size:13px;color:rgba(230,246,255,0.85);font-weight:700;display:block;margin-bottom:6px;}
-            input[type="text"], input[type="number"], textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.09);background:rgba(255,255,255,0.02);color:#e6f6ff;outline:none;font-family:inherit;font-size:14px;}
-            input:focus, textarea:focus{border-color:rgba(125,211,252,0.4);box-shadow:0 0 12px rgba(96,165,250,0.16);}
-            .items-table{width:100%;border-collapse:collapse;margin-top:8px;}
-            .items-table th{font-size:12px;text-align:left;color:rgba(230,246,255,0.7);padding:8px 6px;border-bottom:1px solid rgba(255,255,255,0.08);}
-            .items-table td{padding:6px;vertical-align:middle;}
-            .line-total{font-weight:700;color:#7dd3fc;font-size:13px;white-space:nowrap;}
-            .totals-box{background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:14px;margin-top:14px;max-width:360px;margin-left:auto;}
-            .total-row{display:flex;justify-content:space-between;padding:5px 0;font-size:13px;color:rgba(230,246,255,0.82);}
-            .total-row.grand{border-top:1px solid rgba(255,255,255,0.1);margin-top:6px;padding-top:10px;font-size:16px;font-weight:800;color:#fbbf24;}
+            .grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;}
+            .field{margin-bottom:14px;}
+            label{font-size:13px;color:rgba(230,246,255,0.88);font-weight:700;display:block;margin-bottom:6px;}
+            input[type="text"],input[type="number"],input[type="date"],select,textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);background:rgba(10,20,45,0.8);color:#e6f6ff;outline:none;font-family:inherit;font-size:14px;}
+            input:focus,select:focus,textarea:focus{border-color:rgba(125,211,252,0.45);box-shadow:0 0 12px rgba(96,165,250,0.16);}
+            .pdf-drop{border:2px dashed rgba(251,191,36,0.38);border-radius:12px;padding:20px;text-align:center;background:rgba(251,191,36,0.03);margin-top:6px;}
+            .pdf-drop input[type="file"]{margin-top:10px;color:#e6f6ff;font-size:13px;}
             .btn-row{display:flex;justify-content:space-between;align-items:center;margin-top:20px;gap:12px;flex-wrap:wrap;}
-            .btn{padding:11px 18px;border-radius:12px;font-weight:700;text-decoration:none;display:inline-block;border:0;cursor:pointer;font-size:14px;transition:transform 160ms ease, box-shadow 160ms ease;}
+            .btn{padding:11px 18px;border-radius:12px;font-weight:700;text-decoration:none;display:inline-block;border:0;cursor:pointer;font-size:14px;transition:transform 150ms ease;}
+            .btn:hover{transform:translateY(-1px);}
             .btn-submit{background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#021124;box-shadow:0 8px 26px rgba(245,158,11,0.2);}
-            .btn-submit:hover{transform:translateY(-2px);box-shadow:0 12px 32px rgba(245,158,11,0.28);}
-            .btn-add{background:rgba(125,211,252,0.12);color:#7dd3fc;border:1px solid rgba(125,211,252,0.25);padding:8px 14px;font-size:13px;margin-top:8px;}
-            .btn-remove{background:rgba(239,68,68,0.15);color:#fca5a5;border:1px solid rgba(239,68,68,0.25);padding:6px 10px;border-radius:8px;cursor:pointer;font-weight:700;}
-            .btn-back{background:transparent;border:1px solid rgba(255,255,255,0.12);color:rgba(230,246,255,0.85);}
-            .badge{background:rgba(251,191,36,0.12);color:#fbbf24;padding:4px 10px;border-radius:8px;font-size:13px;font-weight:700;border:1px solid rgba(251,191,36,0.25);}
-            .badge-pending{background:#fef3c7;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:700;}
-            .badge-approved{background:#bbf7d0;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:700;}
-            .badge-denied{background:#fecdd3;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:700;}
-            .error-box{background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);color:#fecaca;padding:10px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;}
-            .quote-card{background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:14px;margin-top:12px;}
+            .btn-back{background:transparent;border:1px solid rgba(255,255,255,0.14);color:rgba(230,246,255,0.88);}
+            .btn-sm{padding:6px 11px;border-radius:8px;font-size:12px;font-weight:700;text-decoration:none;display:inline-block;border:0;cursor:pointer;}
+            .btn-blue{background:linear-gradient(90deg,#60a5fa,#7c3aed);color:#fff;}
+            .btn-ghost{background:rgba(255,255,255,0.06);color:#e6f6ff;border:1px solid rgba(255,255,255,0.12);}
+            .badge{background:rgba(251,191,36,0.14);color:#fbbf24;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;border:1px solid rgba(251,191,36,0.28);}
+            .badge-pending{background:#fef3c7;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:800;}
+            .badge-accepted{background:#bbf7d0;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:800;}
+            .badge-rejected{background:#fecdd3;color:#071133;padding:3px 9px;border-radius:8px;font-size:11px;font-weight:800;}
+            .alert-error{background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);color:#fecaca;padding:12px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;}
+            .alert-ok{background:rgba(52,211,153,0.14);border:1px solid rgba(52,211,153,0.35);color:#a7f3d0;padding:12px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;}
+            .quote-card{background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px;margin-top:12px;}
             .quote-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;}
+            .hash-box{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:#93c5fd;word-break:break-all;background:rgba(2,6,23,0.45);padding:6px 9px;border-radius:6px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;}
             footer{text-align:center;padding:20px;font-size:12px;color:rgba(230,246,255,0.5);}
         </style>
     </head>
     <body>
         <header>
             <h1>🚀 National Public Fund Transparency System</h1>
-            <p>Logged in as: <strong>contractor</strong></p>
+            <p>Logged in as: <strong>contractor</strong> — Tender Quotation PDF Submission</p>
         </header>
 
         <div class="container">
             <div class="card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;border-bottom:1px solid rgba(255,255,255,0.06);padding-bottom:14px;flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.06);padding-bottom:14px;flex-wrap:wrap;gap:8px;">
                     <div>
-                        <h2 style="margin:0;font-size:18px;color:#fff;">📄 Submit Formal Quotation</h2>
-                        <div style="font-size:13px;color:rgba(230,246,255,0.7);margin-top:4px;">Provide estimated cost of work &amp; materials before work begins (not a payment invoice)</div>
+                        <h2 style="margin:0;font-size:18px;color:#fff;">📄 Upload Official Quotation PDF</h2>
+                        <div style="font-size:13px;color:rgba(230,246,255,0.7);margin-top:4px;">Upload your signed commercial quotation PDF. GovChain generates a SHA-256 hash and seals it on the blockchain for government verification.</div>
                     </div>
-                    <span class="badge">Project: {{project_id}}</span>
+                    {% if selected_project_id %}
+                        <span class="badge">Project: {{selected_project_id}}</span>
+                    {% endif %}
                 </div>
 
-                <div class="project-summary">
-                    <div class="summary-item">Project Name<strong>{{project.project_name}}</strong></div>
-                    <div class="summary-item">Allocated Budget<strong>₹{{project.total_budget}}</strong></div>
-                    <div class="summary-item">Released Amount<strong>₹{{project.released_amount|round(2)}}</strong></div>
-                    <div class="summary-item">Assigned Contractor<strong>{{contractor.name if contractor else '—'}}</strong></div>
+                {% if project %}
+                    <div class="project-summary">
+                        <div class="summary-item">Project Name<strong>{{project.project_name}}</strong></div>
+                        <div class="summary-item">Project Budget<strong>₹{{project.total_budget}}</strong></div>
+                        <div class="summary-item">Released Amount<strong>₹{{project.released_amount|round(2)}}</strong></div>
+                        <div class="summary-item">Assigned Contractor<strong>{{contractor.name if contractor else '—'}}</strong></div>
+                    </div>
+                {% endif %}
+
+                <div class="checklist">
+                    <h4>✅ Your Quotation PDF Must Contain:</h4>
+                    <div class="checklist-grid">
+                        <div>• Contractor / company details</div>
+                        <div>• GSTIN (15-character GST number)</div>
+                        <div>• Quotation number &amp; date</div>
+                        <div>• Project description</div>
+                        <div>• Item-wise quantity &amp; unit rate</div>
+                        <div>• Subtotal</div>
+                        <div>• GST percentage &amp; amount</div>
+                        <div>• Other charges (if applicable)</div>
+                        <div>• Grand total including GST</div>
+                        <div>• Quotation validity period</div>
+                        <div>• Terms &amp; conditions</div>
+                        <div>• Authorized signature &amp; company seal</div>
+                    </div>
                 </div>
 
                 {% if error_msg %}
-                    <div class="error-box">⚠️ {{error_msg}}</div>
+                    <div class="alert-error">⚠️ {{error_msg}}</div>
+                {% endif %}
+                {% if success_msg %}
+                    <div class="alert-ok">✅ {{success_msg}}</div>
                 {% endif %}
 
-                <form method="POST" action="/quotation/{{project_id}}" id="quotationForm">
-                    <div class="grid-2">
+                {% if projects|length == 0 %}
+                    <div class="alert-error">No government projects exist yet. Please ask the Government official to create a project first.</div>
+                    <a href="/" class="btn btn-back">← Back to Dashboard</a>
+                {% else %}
+                    <form method="POST" enctype="multipart/form-data" action="{{ '/quotation/' ~ selected_project_id if selected_project_id else '/quotations/upload' }}">
+                        {% if not selected_project_id %}
+                            <div class="field">
+                                <label for="project_id">Select Government Project *</label>
+                                <select id="project_id" name="project_id" required>
+                                    <option value="">-- Choose a government project --</option>
+                                    {% for pid, p in projects.items() %}
+                                        <option value="{{pid}}" {% if active_pid == pid %}selected{% endif %}>{{pid}} — {{p.project_name}} (Budget: ₹{{p.total_budget}})</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                        {% endif %}
+
+                        <div class="grid-2">
+                            <div class="field">
+                                <label for="company_name">Contractor / Company Name *</label>
+                                <input id="company_name" name="company_name" type="text" value="{{contractor.name if contractor else ''}}" placeholder="e.g. Acme Infra Pvt Ltd" required>
+                            </div>
+                            <div class="field">
+                                <label for="gstin">GSTIN (15 characters) *</label>
+                                <input id="gstin" name="gstin" type="text" maxlength="15" placeholder="e.g. 29ABCDE1234F1Z5" style="text-transform:uppercase;" required>
+                            </div>
+                        </div>
+
+                        <div class="grid-3">
+                            <div class="field">
+                                <label for="quotation_number">Quotation Number *</label>
+                                <input id="quotation_number" name="quotation_number" type="text" placeholder="e.g. QTN-2026-001" required>
+                            </div>
+                            <div class="field">
+                                <label for="quotation_date">Quotation Date *</label>
+                                <input id="quotation_date" name="quotation_date" type="date" value="{{today_iso}}" required>
+                            </div>
+                            <div class="field">
+                                <label for="validity_period">Quotation Validity *</label>
+                                <input id="validity_period" name="validity_period" type="text" value="30 Days" placeholder="e.g. 30 Days" required>
+                            </div>
+                        </div>
+
+                        <div class="grid-2">
+                            <div class="field">
+                                <label for="grand_total">Grand Total incl. GST (₹) *</label>
+                                <input id="grand_total" name="grand_total" type="number" step="0.01" min="0.01" placeholder="As stated in your PDF" required>
+                            </div>
+                            <div class="field">
+                                <label for="gst_percent">GST Percentage (%)</label>
+                                <input id="gst_percent" name="gst_percent" type="number" step="0.01" min="0" value="18" required>
+                            </div>
+                        </div>
+
                         <div class="field">
-                            <label for="company_name">Contractor / Company Name</label>
-                            <input id="company_name" name="company_name" type="text" value="{{contractor.name if contractor else ''}}" placeholder="e.g. Acme Infra Pvt Ltd" required>
+                            <label for="summary">Project / Scope Description</label>
+                            <textarea id="summary" name="summary" rows="2" placeholder="Brief summary of work, materials, or tender scope covered in the PDF..."></textarea>
                         </div>
+
                         <div class="field">
-                            <label for="validity_period">Validity Period</label>
-                            <input id="validity_period" name="validity_period" type="text" value="30 Days" placeholder="e.g. 30 Days or Valid till 31 Jan 2027" required>
+                            <label for="quotation_pdf">Upload Official Quotation PDF * <span style="font-weight:400;color:rgba(230,246,255,0.58);">(.pdf only, signed &amp; sealed)</span></label>
+                            <div class="pdf-drop">
+                                <div style="font-size:28px;">📑</div>
+                                <div style="font-size:13px;color:rgba(230,246,255,0.85);margin-top:4px;">Choose your signed quotation PDF — SHA-256 hash will be calculated automatically upon upload</div>
+                                <input id="quotation_pdf" name="quotation_pdf" type="file" accept=".pdf,application/pdf" required>
+                            </div>
                         </div>
-                    </div>
 
-                    <div class="field">
-                        <label>Work / Material Cost Breakdown</label>
-                        <div style="overflow-x:auto;">
-                            <table class="items-table" id="itemsTable">
-                                <thead>
-                                    <tr>
-                                        <th style="width:45%;">Description of Work / Material</th>
-                                        <th style="width:15%;">Quantity</th>
-                                        <th style="width:18%;">Unit Price (₹)</th>
-                                        <th style="width:15%;">Line Total</th>
-                                        <th style="width:7%;"></th>
-                                    </tr>
-                                </thead>
-                                <tbody id="itemsBody">
-                                    <tr class="item-row">
-                                        <td><input name="description[]" type="text" placeholder="e.g. Cement / Road Laying / Labor" required></td>
-                                        <td><input name="quantity[]" type="number" step="0.01" min="0.01" value="1" oninput="recalc()" required></td>
-                                        <td><input name="unit_price[]" type="number" step="0.01" min="0" placeholder="0.00" oninput="recalc()" required></td>
-                                        <td class="line-total">₹0.00</td>
-                                        <td><button type="button" class="btn-remove" onclick="removeRow(this)">✕</button></td>
-                                    </tr>
-                                </tbody>
-                            </table>
+                        <div class="btn-row">
+                            <a href="/" class="btn btn-back">← Back to Dashboard</a>
+                            <button type="submit" class="btn btn-submit">🔒 Upload PDF &amp; Record SHA-256 Hash</button>
                         </div>
-                        <button type="button" class="btn btn-add" onclick="addRow()">+ Add Another Item</button>
-                    </div>
-
-                    <div class="grid-2" style="margin-top:16px;">
-                        <div class="field">
-                            <label for="gst_percent">GST (%)</label>
-                            <input id="gst_percent" name="gst_percent" type="number" step="0.01" min="0" value="18" oninput="recalc()">
-                        </div>
-                        <div class="field">
-                            <label for="other_charges">Other Charges (₹) <span style="font-weight:400;color:rgba(230,246,255,0.55);">(transport, setup, etc.)</span></label>
-                            <input id="other_charges" name="other_charges" type="number" step="0.01" min="0" value="0" oninput="recalc()">
-                        </div>
-                    </div>
-
-                    <div class="totals-box">
-                        <div class="total-row"><span>Subtotal:</span><strong id="subTotalText">₹0.00</strong></div>
-                        <div class="total-row"><span>GST (<span id="gstPctText">18</span>%):</span><strong id="gstAmtText">₹0.00</strong></div>
-                        <div class="total-row"><span>Other Charges:</span><strong id="otherAmtText">₹0.00</strong></div>
-                        <div class="total-row grand"><span>Total Estimated Cost:</span><span id="grandTotalText">₹0.00</span></div>
-                    </div>
-
-                    <div class="field" style="margin-top:16px;">
-                        <label for="terms">Terms &amp; Conditions</label>
-                        <textarea id="terms" name="terms" rows="3" placeholder="Delivery timeline, warranty, material quality standards, payment terms...">Prices are estimates valid for the stated period. Work commences upon official government approval. Subject to quality inspection and milestone verification.</textarea>
-                    </div>
-
-                    <div class="btn-row">
-                        <a href="/" class="btn btn-back">← Back to Dashboard</a>
-                        <button type="submit" class="btn btn-submit">Submit Quotation</button>
-                    </div>
-                </form>
+                    </form>
+                {% endif %}
             </div>
 
             <div class="card">
-                <h3 style="margin-top:0;font-size:16px;color:#fff;">📋 Submitted Quotations for Project {{project_id}}</h3>
+                <h3 style="margin-top:0;font-size:16px;color:#fff;">📚 Submitted Quotation PDFs {% if selected_project_id %}(Project {{selected_project_id}}){% endif %}</h3>
                 {% if project_quotes|length == 0 %}
-                    <p style="color:rgba(230,246,255,0.65);font-size:13px;margin-bottom:0;">No quotations submitted yet for this project.</p>
+                    <p style="color:rgba(230,246,255,0.65);font-size:13px;margin-bottom:0;">No quotation PDFs uploaded yet.</p>
                 {% else %}
                     {% for q in project_quotes|reverse %}
                         <div class="quote-card">
                             <div class="quote-head">
                                 <div>
                                     <strong style="color:#fff;font-size:14px;">{{q.company_name}}</strong>
-                                    <span style="color:rgba(230,246,255,0.6);font-size:12px;"> &nbsp;•&nbsp; Quote #{{q.id}} &nbsp;•&nbsp; Valid: {{q.validity_period}}</span>
+                                    <span style="color:rgba(230,246,255,0.62);font-size:12px;"> • Project {{q.project_id}} • {{q.quotation_number}} • Date: {{q.quotation_date}}</span>
                                 </div>
-                                <div>
+                                <div style="display:flex;gap:8px;align-items:center;">
                                     {% if q.status == 'pending' %}
                                         <span class="badge-pending">PENDING</span>
-                                    {% elif q.status == 'approved' %}
-                                        <span class="badge-approved">APPROVED</span>
+                                    {% elif q.status == 'accepted' %}
+                                        <span class="badge-accepted">ACCEPTED</span>
                                     {% else %}
-                                        <span class="badge-denied">DENIED</span>
+                                        <span class="badge-rejected">REJECTED</span>
                                     {% endif %}
+                                    <a href="/quotation_pdf/{{q.project_id}}/{{q.id}}" target="_blank" class="btn-sm btn-blue">View PDF</a>
+                                    <a href="/quotation_pdf/{{q.project_id}}/{{q.id}}?download=1" class="btn-sm btn-ghost">Download</a>
                                 </div>
                             </div>
                             <div style="font-size:13px;color:rgba(230,246,255,0.85);">
-                                Items: <strong>{{q['items']|length}}</strong> &nbsp;|&nbsp;
-                                Subtotal: <strong>₹{{q.subtotal}}</strong> &nbsp;|&nbsp;
-                                GST ({{q.gst_percent}}%): <strong>₹{{q.gst_amount}}</strong> &nbsp;|&nbsp;
-                                Other: <strong>₹{{q.other_charges}}</strong> &nbsp;|&nbsp;
-                                <span style="color:#fbbf24;">Total Estimate: <strong>₹{{q.total_cost}}</strong></span>
+                                <strong>GSTIN:</strong> {{q.gstin}} &nbsp;|&nbsp;
+                                <strong>Grand Total:</strong> <span style="color:#fbbf24;font-weight:700;">₹{{q.grand_total}}</span> (incl. {{q.gst_percent}}% GST) &nbsp;|&nbsp;
+                                <strong>Valid:</strong> {{q.validity_period}} &nbsp;|&nbsp;
+                                <strong>File:</strong> {{q.original_filename}} ({{ (q.file_size / 1024)|round(1) }} KB)
+                            </div>
+                            <div class="hash-box">
+                                <span>SHA-256: {{q.doc_hash}}</span>
+                                <button type="button" class="btn-sm btn-ghost" onclick="navigator.clipboard && navigator.clipboard.writeText('{{q.doc_hash}}'); this.textContent='Copied!'; setTimeout(()=>this.textContent='Copy',1200);">Copy</button>
                             </div>
                         </div>
                     {% endfor %}
@@ -1362,53 +1457,102 @@ def quotation(project_id):
             </div>
         </div>
 
-        <footer>
-            © 2026 Transparency Blockchain Prototype | AI Powered Fraud Detection
-        </footer>
-
-        <script>
-            function addRow(){
-                const tbody = document.getElementById('itemsBody');
-                const tr = document.createElement('tr');
-                tr.className = 'item-row';
-                tr.innerHTML = '<td><input name="description[]" type="text" placeholder="Work or material description" required></td>'
-                    + '<td><input name="quantity[]" type="number" step="0.01" min="0.01" value="1" oninput="recalc()" required></td>'
-                    + '<td><input name="unit_price[]" type="number" step="0.01" min="0" placeholder="0.00" oninput="recalc()" required></td>'
-                    + '<td class="line-total">₹0.00</td>'
-                    + '<td><button type="button" class="btn-remove" onclick="removeRow(this)">✕</button></td>';
-                tbody.appendChild(tr);
-            }
-            function removeRow(btn){
-                const rows = document.querySelectorAll('#itemsBody .item-row');
-                if(rows.length <= 1){ return; }
-                btn.closest('tr').remove();
-                recalc();
-            }
-            function recalc(){
-                let subtotal = 0;
-                document.querySelectorAll('#itemsBody .item-row').forEach(row => {
-                    const qty = parseFloat(row.querySelector('input[name="quantity[]"]').value) || 0;
-                    const price = parseFloat(row.querySelector('input[name="unit_price[]"]').value) || 0;
-                    const lt = qty * price;
-                    subtotal += lt;
-                    row.querySelector('.line-total').textContent = '₹' + lt.toFixed(2);
-                });
-                const gstPct = parseFloat(document.getElementById('gst_percent').value) || 0;
-                const other = parseFloat(document.getElementById('other_charges').value) || 0;
-                const gstAmt = subtotal * (gstPct / 100);
-                const grand = subtotal + gstAmt + other;
-                document.getElementById('subTotalText').textContent = '₹' + subtotal.toFixed(2);
-                document.getElementById('gstPctText').textContent = gstPct.toFixed(2).replace(/\\.00$/, '');
-                document.getElementById('gstAmtText').textContent = '₹' + gstAmt.toFixed(2);
-                document.getElementById('otherAmtText').textContent = '₹' + other.toFixed(2);
-                document.getElementById('grandTotalText').textContent = '₹' + grand.toFixed(2);
-            }
-            document.addEventListener('DOMContentLoaded', recalc);
-        </script>
+        <footer>© 2026 Transparency Blockchain Prototype | SHA-256 Document Integrity</footer>
     </body>
     </html>
     """
-    return render_template_string(quotation_html, project=project, project_id=project_id, contractor=contractor, project_quotes=project_quotes, error_msg=error_msg)
+    return render_template_string(
+        quotation_html,
+        projects=projects,
+        selected_project_id=selected_project_id,
+        active_pid=active_pid,
+        project=project,
+        contractor=contractor,
+        project_quotes=project_quotes,
+        error_msg=error_msg,
+        success_msg=success_msg,
+        today_iso=today_iso
+    )
+
+
+@app.route("/quotations/upload", methods=["GET", "POST"])
+def upload_quotation_select():
+    return _handle_quotation_submission(selected_project_id=None)
+
+
+@app.route("/quotation/<project_id>", methods=["GET", "POST"])
+def quotation(project_id):
+    return _handle_quotation_submission(selected_project_id=project_id)
+
+
+@app.route("/quotation_pdf/<project_id>/<quote_id>")
+def serve_quotation_pdf(project_id, quote_id):
+    if "role" not in session:
+        return redirect("/login")
+    lst = quotations.get(project_id, [])
+    quote = next((q for q in lst if q["id"] == quote_id), None)
+    if not quote:
+        return "Quotation PDF not found", 404
+    quote_dir = os.path.join(UPLOAD_ROOT, "quotations", project_id)
+    as_att = request.args.get("download") == "1"
+    return send_from_directory(
+        quote_dir,
+        quote["pdf_filename"],
+        mimetype="application/pdf",
+        as_attachment=as_att,
+        download_name=quote.get("original_filename", quote["pdf_filename"])
+    )
+
+
+@app.route("/verify_quotation/<project_id>/<quote_id>")
+def verify_quotation_hash(project_id, quote_id):
+    if "role" not in session:
+        return jsonify({"verified": False, "status": "UNAUTHORIZED", "message": "Login required"}), 401
+    lst = quotations.get(project_id, [])
+    quote = next((q for q in lst if q["id"] == quote_id), None)
+    if not quote:
+        return jsonify({"verified": False, "status": "NOT_FOUND", "message": "Quotation not found"}), 404
+
+    stored_hash = quote["doc_hash"]
+    blockchain_hash = find_blockchain_quotation_hash(project_id, quote_id)
+    pdf_path = os.path.join(UPLOAD_ROOT, "quotations", project_id, quote["pdf_filename"])
+
+    if not os.path.exists(pdf_path):
+        return jsonify({
+            "verified": False,
+            "status": "FILE_MISSING",
+            "file_exists": False,
+            "stored_hash": stored_hash,
+            "blockchain_hash": blockchain_hash,
+            "actual_file_hash": None,
+            "chain_valid": blockchain.is_chain_valid(),
+            "message": "PDF file is missing from storage."
+        })
+
+    actual_hash = sha256_file(pdf_path)
+    chain_valid = blockchain.is_chain_valid()
+    verified = (actual_hash == stored_hash) and (blockchain_hash is not None and actual_hash == blockchain_hash) and chain_valid
+
+    if verified:
+        status = "AUTHENTIC"
+        message = "SHA-256 hash matches both the stored record and the immutable blockchain ledger. Document has NOT been tampered with."
+    elif not chain_valid:
+        status = "CHAIN_INVALID"
+        message = "Blockchain integrity check failed! Ledger may have been modified."
+    else:
+        status = "TAMPERED"
+        message = "ALERT: Current PDF file hash does NOT match the blockchain SHA-256 hash! Document may have been altered."
+
+    return jsonify({
+        "verified": verified,
+        "status": status,
+        "file_exists": True,
+        "stored_hash": stored_hash,
+        "blockchain_hash": blockchain_hash,
+        "actual_file_hash": actual_hash,
+        "chain_valid": chain_valid,
+        "message": message
+    })
 
 
 @app.route("/handle_quotation/<project_id>/<quote_id>", methods=["GET", "POST"])
@@ -1416,155 +1560,124 @@ def handle_quotation(project_id, quote_id):
     if "role" not in session:
         return redirect("/login")
     if session.get("role") != "government":
-        return render_template_string("""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Unauthorized — GovChain</title>
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>
-                body { margin:0; font-family:'Inter', system-ui, -apple-system, sans-serif; background:linear-gradient(135deg,#071033,#081222); color:#e6f6ff; display:flex; align-items:center; justify-content:center; height:100vh; }
-                .card { background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:14px; padding:28px; box-shadow:0 12px 40px rgba(2,6,23,0.7); text-align:center; max-width:440px; border:1px solid rgba(255,255,255,0.05); }
-                h2 { color:#fb7185; margin-top:0; font-size:20px; }
-                p { color:rgba(230,246,255,0.75); margin:12px 0 20px 0; }
-                a { color:#60a5fa; text-decoration:none; font-weight:700; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2>⛔ Access Denied</h2>
-                <p>Only government officials can review and approve quotations.</p>
-                <a href="/">← Back to Dashboard</a>
-            </div>
-        </body>
-        </html>
-        """), 403
+        return _render_status_card(
+            "Unauthorized",
+            "⛔ Access Denied",
+            "Only government officials can verify, accept, or reject quotations.",
+            color="#fb7185",
+            code=403
+        )
 
     project = projects.get(project_id)
     if not project:
-        return "Project not found", 404
+        return _render_status_card("Project Not Found", "⚠️ Project Not Found", f"Project {project_id} does not exist.", color="#fbbf24", code=404)
 
     lst = quotations.get(project_id, [])
     quote = next((q for q in lst if q["id"] == quote_id), None)
     if not quote:
-        return render_template_string("""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Quotation Not Found — GovChain</title>
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>
-                body { margin:0; font-family:'Inter', system-ui, -apple-system, sans-serif; background:linear-gradient(135deg,#071033,#081222); color:#e6f6ff; display:flex; align-items:center; justify-content:center; height:100vh; }
-                .card { background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:14px; padding:28px; box-shadow:0 12px 40px rgba(2,6,23,0.7); text-align:center; max-width:440px; border:1px solid rgba(255,255,255,0.05); }
-                h2 { color:#fbbf24; margin-top:0; font-size:20px; }
-                p { color:rgba(230,246,255,0.75); margin:12px 0 20px 0; }
-                a { color:#60a5fa; text-decoration:none; font-weight:700; }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2>⚠️ Quotation Not Found</h2>
-                <p>Quotation <strong>#{{quote_id}}</strong> for project <strong>{{project_id}}</strong> does not exist.</p>
-                <a href="/">← Back to Dashboard</a>
-            </div>
-        </body>
-        </html>
-        """, project_id=project_id, quote_id=quote_id), 404
+        return _render_status_card("Quotation Not Found", "⚠️ Quotation Not Found", f"Quotation #{quote_id} for project {project_id} does not exist.", color="#fbbf24", code=404)
 
     if request.method == "POST":
         if quote["status"] != "pending":
             return redirect("/")
-        decision = request.form.get("decision")
-        if decision == "approve":
-            quote["status"] = "approved"
-            blockchain.add_block({
-                "action": "Quotation Approved",
-                "project_id": project_id,
-                "quote_id": quote_id,
-                "company_name": quote["company_name"],
-                "total_cost": quote["total_cost"],
-                "approved_by": "government"
-            })
-            try:
-                socketio.emit('refresh', {'msg': f'Quotation approved for {project_id}'}, broadcast=True)
-            except Exception:
-                pass
+        decision = request.form.get("decision", "").lower()
+        review_note = request.form.get("review_note", "").strip()
+        if decision in ("accept", "approve"):
+            quote["status"] = "accepted"
+            action = "Quotation Accepted"
+            msg = f"Quotation {quote['quotation_number']} accepted for project {project_id}"
         else:
-            quote["status"] = "denied"
-            blockchain.add_block({
-                "action": "Quotation Denied",
-                "project_id": project_id,
-                "quote_id": quote_id,
-                "company_name": quote["company_name"],
-                "denied_by": "government"
-            })
-            try:
-                socketio.emit('refresh', {'msg': f'Quotation denied for {project_id}'}, broadcast=True)
-            except Exception:
-                pass
+            quote["status"] = "rejected"
+            action = "Quotation Rejected"
+            msg = f"Quotation {quote['quotation_number']} rejected for project {project_id}"
+
+        quote["reviewed_by"] = "government"
+        quote["reviewed_at"] = datetime.datetime.utcnow().isoformat()
+        quote["review_note"] = review_note
+
+        blockchain.add_block({
+            "action": action,
+            "project_id": project_id,
+            "quote_id": quote_id,
+            "quotation_number": quote["quotation_number"],
+            "company_name": quote["company_name"],
+            "gstin": quote["gstin"],
+            "grand_total": quote["grand_total"],
+            "document_sha256": quote["doc_hash"],
+            "review_note": review_note,
+            "reviewed_by": "government"
+        })
+        try:
+            socketio.emit("refresh", {"msg": msg}, broadcast=True)
+        except Exception:
+            pass
         return redirect("/")
+
+    blockchain_hash = find_blockchain_quotation_hash(project_id, quote_id)
 
     handle_quote_html = """
     <!DOCTYPE html>
     <html>
     <head>
-        <title>Review Quotation — {{project_id}}</title>
+        <title>Review &amp; Verify Quotation — {{project_id}}</title>
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
             :root{ --bg-a:#071033; --bg-b:#081222; }
             *{box-sizing:border-box}
-            body{margin:0;font-family:'Inter', 'Segoe UI', system-ui, -apple-system, Arial; background: linear-gradient(135deg,var(--bg-a), var(--bg-b)); color:#e6f6ff; min-height:100vh; display:flex; flex-direction:column;}
-            header{padding:24px;text-align:center;background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);}
+            body{margin:0;font-family:'Inter','Segoe UI',system-ui,-apple-system,Arial;background:linear-gradient(135deg,var(--bg-a),var(--bg-b));color:#e6f6ff;min-height:100vh;display:flex;flex-direction:column;}
+            header{padding:22px;text-align:center;background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent);}
             header h1{margin:0;font-size:20px}
-            .container{padding:24px;max-width:860px;margin:0 auto;width:100%;flex:1;}
-            .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:14px;padding:24px;box-shadow:0 12px 40px rgba(2,6,23,0.7);border:1px solid rgba(255,255,255,0.05);}
-            .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px;padding:14px;background:rgba(255,255,255,0.015);border-radius:10px;border:1px solid rgba(255,255,255,0.04);}
+            header p{margin:6px 0 0 0;color:rgba(230,246,255,0.75)}
+            .container{padding:22px;max-width:1060px;margin:0 auto;width:100%;flex:1;}
+            .card{background:linear-gradient(180deg,rgba(255,255,255,0.025),rgba(255,255,255,0.01));border-radius:14px;padding:22px;margin-bottom:18px;box-shadow:0 12px 40px rgba(2,6,23,0.7);border:1px solid rgba(255,255,255,0.06);}
+            .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px;padding:14px;background:rgba(255,255,255,0.02);border-radius:10px;border:1px solid rgba(255,255,255,0.04);}
             .summary div{font-size:12px;color:rgba(230,246,255,0.65);}
-            .summary strong{display:block;font-size:14px;color:#fff;margin-top:2px;}
-            table{width:100%;border-collapse:collapse;margin-top:12px;}
-            th, td{padding:10px 8px;border-bottom:1px solid rgba(255,255,255,0.07);font-size:13px;text-align:left;}
-            th{color:rgba(230,246,255,0.7);font-size:12px;}
-            td.num, th.num{text-align:right;}
-            .totals{max-width:340px;margin-left:auto;margin-top:14px;padding:12px;background:rgba(255,255,255,0.02);border-radius:10px;border:1px solid rgba(255,255,255,0.05);}
-            .trow{display:flex;justify-content:space-between;padding:5px 0;font-size:13px;}
-            .trow.grand{border-top:1px solid rgba(255,255,255,0.12);margin-top:6px;padding-top:8px;font-size:16px;font-weight:800;color:#fbbf24;}
-            .terms{margin-top:16px;padding:12px;background:rgba(255,255,255,0.015);border-radius:10px;font-size:13px;color:rgba(230,246,255,0.85);}
-            .badge{background:rgba(125,211,252,0.1);color:#7dd3fc;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;border:1px solid rgba(125,211,252,0.2);}
-            .badge-pending{background:#fef3c7;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;}
-            .badge-approved{background:#bbf7d0;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;}
-            .badge-denied{background:#fecdd3;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;}
-            .btn-row{display:flex;justify-content:space-between;align-items:center;margin-top:20px;gap:10px;flex-wrap:wrap;}
-            .btn{padding:11px 18px;border-radius:12px;font-weight:700;text-decoration:none;border:0;cursor:pointer;font-size:14px;}
-            .btn-approve{background:linear-gradient(90deg,#34d399,#60a5fa);color:#021124;}
-            .btn-deny{background:linear-gradient(90deg,#fb7185,#ef4444);color:#fff;}
-            .btn-print{background:rgba(255,255,255,0.08);color:#fff;}
-            .btn-back{background:transparent;border:1px solid rgba(255,255,255,0.12);color:rgba(230,246,255,0.85);}
-            .status-banner{padding:12px;border-radius:10px;text-align:center;font-weight:700;margin-top:16px;}
-            .status-banner.approved{background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.3);color:#6ee7b7;}
-            .status-banner.denied{background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.3);color:#fca5a5;}
-            @media print { body{background:#fff;color:#000;} .btn-row, header p{display:none;} .card{box-shadow:none;border:1px solid #ccc;background:#fff;color:#000;} .summary strong, td, th, .terms{color:#000;} }
+            .summary strong{display:block;font-size:14px;color:#fff;margin-top:3px;word-break:break-word;}
+            .badge{background:rgba(125,211,252,0.12);color:#7dd3fc;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:700;border:1px solid rgba(125,211,252,0.22);}
+            .badge-pending{background:#fef3c7;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:800;}
+            .badge-accepted{background:#bbf7d0;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:800;}
+            .badge-rejected{background:#fecdd3;color:#071133;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:800;}
+            .hash-panel{background:rgba(2,6,23,0.45);border:1px solid rgba(125,211,252,0.2);border-radius:12px;padding:14px;margin-bottom:16px;}
+            .hash-line{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#93c5fd;word-break:break-all;margin:4px 0;}
+            .verify-result{margin-top:12px;padding:12px;border-radius:10px;font-size:13px;display:none;}
+            .verify-result.ok{display:block;background:rgba(52,211,153,0.13);border:1px solid rgba(52,211,153,0.4);color:#a7f3d0;}
+            .verify-result.bad{display:block;background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.45);color:#fecaca;}
+            .pdf-toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;}
+            .pdf-frame{width:100%;height:580px;border:1px solid rgba(255,255,255,0.12);border-radius:10px;background:#fff;}
+            textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);background:rgba(10,20,45,0.8);color:#e6f6ff;font-family:inherit;font-size:13px;}
+            .btn-row{display:flex;justify-content:space-between;align-items:center;margin-top:16px;gap:10px;flex-wrap:wrap;}
+            .btn{padding:10px 18px;border-radius:11px;font-weight:700;text-decoration:none;display:inline-block;border:0;cursor:pointer;font-size:13px;}
+            .btn-accept{background:linear-gradient(90deg,#34d399,#60a5fa);color:#021124;}
+            .btn-reject{background:linear-gradient(90deg,#fb7185,#ef4444);color:#fff;}
+            .btn-verify{background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#021124;}
+            .btn-blue{background:linear-gradient(90deg,#60a5fa,#7c3aed);color:#fff;}
+            .btn-back{background:transparent;border:1px solid rgba(255,255,255,0.14);color:rgba(230,246,255,0.88);}
+            .status-banner{padding:13px;border-radius:10px;text-align:center;font-weight:700;margin-top:14px;font-size:14px;}
+            .status-banner.accepted{background:rgba(52,211,153,0.13);border:1px solid rgba(52,211,153,0.35);color:#6ee7b7;}
+            .status-banner.rejected{background:rgba(239,68,68,0.13);border:1px solid rgba(239,68,68,0.35);color:#fca5a5;}
         </style>
     </head>
     <body>
         <header>
             <h1>🚀 National Public Fund Transparency System</h1>
-            <p>Logged in as: <strong>government</strong></p>
+            <p>Logged in as: <strong>government</strong> — Quotation PDF Verification &amp; Tender Decision</p>
         </header>
+
         <div class="container">
             <div class="card">
                 <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.06);padding-bottom:12px;margin-bottom:16px;flex-wrap:wrap;gap:8px;">
                     <div>
-                        <h2 style="margin:0;font-size:18px;">📄 Formal Quotation Document</h2>
-                        <div style="font-size:12px;color:rgba(230,246,255,0.65);margin-top:4px;">Estimated cost document submitted before starting work (not an invoice)</div>
+                        <h2 style="margin:0;font-size:18px;">📄 Quotation Review — {{quote.quotation_number}}</h2>
+                        <div style="font-size:12px;color:rgba(230,246,255,0.68);margin-top:4px;">Verify the actual uploaded PDF and its SHA-256 blockchain hash before accepting or rejecting.</div>
                     </div>
                     <div style="display:flex;gap:8px;align-items:center;">
-                        <span class="badge">Quote #{{quote.id}}</span>
+                        <span class="badge">Project: {{project_id}}</span>
                         {% if quote.status == 'pending' %}
                             <span class="badge-pending">PENDING</span>
-                        {% elif quote.status == 'approved' %}
-                            <span class="badge-approved">APPROVED</span>
+                        {% elif quote.status == 'accepted' %}
+                            <span class="badge-accepted">ACCEPTED</span>
                         {% else %}
-                            <span class="badge-denied">DENIED</span>
+                            <span class="badge-rejected">REJECTED</span>
                         {% endif %}
                     </div>
                 </div>
@@ -1572,70 +1685,96 @@ def handle_quotation(project_id, quote_id):
                 <div class="summary">
                     <div>Project<strong>{{project.project_name}} ({{project_id}})</strong></div>
                     <div>Company Name<strong>{{quote.company_name}}</strong></div>
+                    <div>GSTIN<strong>{{quote.gstin}}</strong></div>
+                    <div>Quotation Date<strong>{{quote.quotation_date}}</strong></div>
                     <div>Validity Period<strong>{{quote.validity_period}}</strong></div>
-                    <div>Project Budget<strong>₹{{project.total_budget}}</strong></div>
+                    <div>GST %<strong>{{quote.gst_percent}}%</strong></div>
+                    <div>Grand Total (incl. GST)<strong style="color:#fbbf24;font-size:16px;">₹{{quote.grand_total}}</strong></div>
+                    <div>Allocated Project Budget<strong>₹{{project.total_budget}}</strong></div>
                 </div>
 
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Description of Work / Material</th>
-                            <th class="num">Qty</th>
-                            <th class="num">Unit Price (₹)</th>
-                            <th class="num">Line Total (₹)</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {% for item in quote['items'] %}
-                            <tr>
-                                <td>{{item.description}}</td>
-                                <td class="num">{{item.qty}}</td>
-                                <td class="num">₹{{item.unit_price}}</td>
-                                <td class="num">₹{{item.line_total}}</td>
-                            </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
+                {% if quote.summary %}
+                    <div style="margin-bottom:16px;padding:12px;background:rgba(255,255,255,0.018);border-radius:10px;font-size:13px;color:rgba(230,246,255,0.88);">
+                        <strong>Scope / Description:</strong> {{quote.summary}}
+                    </div>
+                {% endif %}
 
-                <div class="totals">
-                    <div class="trow"><span>Subtotal:</span><strong>₹{{quote.subtotal}}</strong></div>
-                    <div class="trow"><span>GST ({{quote.gst_percent}}%):</span><strong>₹{{quote.gst_amount}}</strong></div>
-                    <div class="trow"><span>Other Charges:</span><strong>₹{{quote.other_charges}}</strong></div>
-                    <div class="trow grand"><span>Total Estimated Cost:</span><span>₹{{quote.total_cost}}</span></div>
+                <div class="hash-panel">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                        <strong style="font-size:13px;color:#7dd3fc;">🔐 SHA-256 Document Integrity Verification</strong>
+                        <button type="button" class="btn btn-verify" onclick="verifyHash()" id="verifyBtn">🔍 Verify Document Hash</button>
+                    </div>
+                    <div class="hash-line"><strong>Stored Hash:</strong> {{quote.doc_hash}}</div>
+                    <div class="hash-line"><strong>Blockchain Hash:</strong> {{blockchain_hash or 'Not found on chain'}}</div>
+                    <div id="verifyResult" class="verify-result"></div>
                 </div>
 
-                <div class="terms">
-                    <strong>Terms &amp; Conditions:</strong><br>{{quote.terms}}
+                <div class="pdf-toolbar">
+                    <div style="font-size:13px;color:rgba(230,246,255,0.82);">
+                        <strong>Uploaded PDF:</strong> {{quote.original_filename}} ({{ (quote.file_size / 1024)|round(1) }} KB)
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <a href="/quotation_pdf/{{project_id}}/{{quote.id}}" target="_blank" class="btn btn-back">↗ Open PDF in New Tab</a>
+                        <a href="/quotation_pdf/{{project_id}}/{{quote.id}}?download=1" class="btn btn-blue">⬇ Download PDF</a>
+                    </div>
                 </div>
+                <iframe class="pdf-frame" src="/quotation_pdf/{{project_id}}/{{quote.id}}"></iframe>
 
                 {% if quote.status == 'pending' %}
-                    <form method="POST" action="/handle_quotation/{{project_id}}/{{quote.id}}">
+                    <form method="POST" action="/handle_quotation/{{project_id}}/{{quote.id}}" style="margin-top:18px;">
+                        <label for="review_note" style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;color:rgba(230,246,255,0.88);">Government Review Note (optional)</label>
+                        <textarea id="review_note" name="review_note" rows="2" placeholder="e.g., GSTIN and seal verified. Lowest compliant tender quote."></textarea>
                         <div class="btn-row">
-                            <div style="display:flex;gap:8px;">
-                                <a href="/" class="btn btn-back">← Back to Dashboard</a>
-                                <button type="button" onclick="window.print()" class="btn btn-print">🖨 Print / PDF</button>
-                            </div>
-                            <div style="display:flex;gap:10px;">
-                                <button type="submit" name="decision" value="deny" class="btn btn-deny">✕ Deny</button>
-                                <button type="submit" name="decision" value="approve" class="btn btn-approve">✓ Approve Quotation</button>
+                            <a href="/" class="btn btn-back">← Back to Dashboard</a>
+                            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                                <button type="submit" name="decision" value="reject" class="btn btn-reject">✕ Reject Quotation</button>
+                                <button type="submit" name="decision" value="accept" class="btn btn-accept">✓ Accept Quotation</button>
                             </div>
                         </div>
                     </form>
                 {% else %}
                     <div class="status-banner {{quote.status}}">
-                        This quotation has been <strong>{{quote.status|upper}}</strong> by the government.
+                        This quotation has been <strong>{{quote.status|upper}}</strong> by {{quote.reviewed_by or 'government'}}
+                        {% if quote.reviewed_at %} on {{quote.reviewed_at}}{% endif %}.
+                        {% if quote.review_note %}<div style="font-weight:400;margin-top:6px;">Note: {{quote.review_note}}</div>{% endif %}
                     </div>
                     <div class="btn-row" style="justify-content:center;">
                         <a href="/" class="btn btn-back">← Back to Dashboard</a>
-                        <button type="button" onclick="window.print()" class="btn btn-print">🖨 Print / PDF</button>
                     </div>
                 {% endif %}
             </div>
         </div>
+
+        <script>
+            async function verifyHash(){
+                const btn = document.getElementById('verifyBtn');
+                const box = document.getElementById('verifyResult');
+                btn.textContent = 'Checking...';
+                try {
+                    const res = await fetch('/verify_quotation/{{project_id}}/{{quote.id}}');
+                    const data = await res.json();
+                    box.className = 'verify-result ' + (data.verified ? 'ok' : 'bad');
+                    box.innerHTML = '<strong>' + (data.verified ? '✅ AUTHENTIC: ' : '🚨 ' + data.status + ': ') + '</strong>'
+                        + data.message
+                        + '<div class="hash-line" style="margin-top:8px;"><strong>Live File Hash:</strong> ' + (data.actual_file_hash || 'MISSING') + '</div>';
+                } catch (e) {
+                    box.className = 'verify-result bad';
+                    box.textContent = 'Verification request failed: ' + e;
+                } finally {
+                    btn.textContent = '🔍 Verify Document Hash';
+                }
+            }
+        </script>
     </body>
     </html>
     """
-    return render_template_string(handle_quote_html, project=project, project_id=project_id, quote=quote)
+    return render_template_string(
+        handle_quote_html,
+        project=project,
+        project_id=project_id,
+        quote=quote,
+        blockchain_hash=blockchain_hash
+    )
 
 # Serve uploaded images
 @app.route("/uploads/<project_id>/<filename>")
@@ -1812,33 +1951,50 @@ def home():
                             {% endfor %}
                         {% endfor %}
 
-                        <!-- Show pending quotations -->
-                        <h3 style="margin:12px 0 8px 0;">📄 Pending Quotations</h3>
+                        <!-- Show submitted quotation PDFs -->
+                        <h3 style="margin:12px 0 8px 0;">📄 Submitted Quotation PDFs</h3>
+                        {% set ns = namespace(has_quotes=false) %}
                         {% for pid, qlist in quotations.items() %}
                             {% for q in qlist %}
-                                {% if q.status == 'pending' %}
-                                    <div style="background:rgba(0,0,0,0.16);padding:10px;border-radius:10px;margin-bottom:10px;">
-                                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                                            <div><strong>{{pid}}</strong> &nbsp; <span style="color:rgba(255,255,255,0.75)">{{q.company_name}}</span></div>
-                                            <div style="display:flex;gap:6px;align-items:center;">
-                                                <a href="/handle_quotation/{{pid}}/{{q.id}}" class="btn btn-blue" style="padding:6px 12px;font-size:12px;">Review</a>
-                                                <form method="POST" action="/handle_quotation/{{pid}}/{{q.id}}" style="display:inline;">
-                                                    <button class="btn btn-green" name="decision" value="approve">Approve</button>
-                                                </form>
-                                                <form method="POST" action="/handle_quotation/{{pid}}/{{q.id}}" style="display:inline;">
-                                                    <button class="btn btn-red" name="decision" value="deny">Deny</button>
-                                                </form>
-                                            </div>
+                                {% set ns.has_quotes = true %}
+                                <div style="background:rgba(0,0,0,0.18);padding:12px;border-radius:10px;margin-bottom:10px;border:1px solid rgba(255,255,255,0.06);">
+                                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                        <div>
+                                            <strong>{{pid}}</strong> • <strong>{{q.company_name}}</strong>
+                                            <span style="color:rgba(255,255,255,0.68);font-size:12px;">({{q.quotation_number}})</span>
+                                            {% if q.status == 'pending' %}
+                                                <span style="background:#fef3c7;color:#071133;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:800;margin-left:6px;">PENDING</span>
+                                            {% elif q.status == 'accepted' %}
+                                                <span style="background:#bbf7d0;color:#071133;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:800;margin-left:6px;">ACCEPTED</span>
+                                            {% else %}
+                                                <span style="background:#fecdd3;color:#071133;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:800;margin-left:6px;">REJECTED</span>
+                                            {% endif %}
                                         </div>
-                                        <div style="margin-top:8px;font-size:13px;">
-                                            <strong>Estimated Total:</strong> <span style="color:#fbbf24;">₹{{q.total_cost}}</span> (incl. {{q.gst_percent}}% GST) &nbsp;|&nbsp;
-                                            <strong>Valid:</strong> {{q.validity_period}} &nbsp;|&nbsp;
-                                            <strong>Items:</strong> {{q['items']|length}}
+                                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                                            <a href="/quotation_pdf/{{pid}}/{{q.id}}" target="_blank" class="btn" style="padding:6px 10px;font-size:12px;background:rgba(255,255,255,0.08);color:#fff;">View PDF</a>
+                                            <a href="/handle_quotation/{{pid}}/{{q.id}}" class="btn btn-blue" style="padding:6px 11px;font-size:12px;">Review &amp; Verify</a>
+                                            {% if q.status == 'pending' %}
+                                                <form method="POST" action="/handle_quotation/{{pid}}/{{q.id}}" style="display:inline;">
+                                                    <button class="btn btn-green" style="padding:6px 10px;font-size:12px;" name="decision" value="accept">Accept</button>
+                                                </form>
+                                                <form method="POST" action="/handle_quotation/{{pid}}/{{q.id}}" style="display:inline;">
+                                                    <button class="btn btn-red" style="padding:6px 10px;font-size:12px;" name="decision" value="reject">Reject</button>
+                                                </form>
+                                            {% endif %}
                                         </div>
                                     </div>
-                                {% endif %}
+                                    <div style="margin-top:8px;font-size:12px;color:rgba(230,246,255,0.85);">
+                                        <strong>GSTIN:</strong> {{q.gstin}} &nbsp;|&nbsp;
+                                        <strong>Grand Total:</strong> <span style="color:#fbbf24;font-weight:700;">₹{{q.grand_total}}</span> (incl. {{q.gst_percent}}% GST) &nbsp;|&nbsp;
+                                        <strong>Valid:</strong> {{q.validity_period}} &nbsp;|&nbsp;
+                                        <span class="hash" title="{{q.doc_hash}}">SHA-256: {{q.doc_hash[:16]}}...</span>
+                                    </div>
+                                </div>
                             {% endfor %}
                         {% endfor %}
+                        {% if not ns.has_quotes %}
+                            <div style="font-size:12px;color:rgba(230,246,255,0.58);">No quotation PDFs uploaded yet.</div>
+                        {% endif %}
                     </div>
                 </div>
 
@@ -1943,6 +2099,15 @@ def home():
                 }
             </script>
         {% else %}
+            {% if role == "contractor" %}
+                <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:18px;border:1px solid rgba(251,191,36,0.22);">
+                    <div>
+                        <h3 style="margin:0;font-size:16px;color:#fbbf24;">📄 Tender Quotation Submission</h3>
+                        <div style="font-size:13px;color:rgba(230,246,255,0.75);margin-top:4px;">Upload your signed &amp; sealed quotation PDF (with GSTIN, item breakdown, terms &amp; grand total). A SHA-256 hash is sealed on the blockchain for government verification.</div>
+                    </div>
+                    <a href="/quotations/upload" class="btn" style="background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#021124;box-shadow:0 8px 24px rgba(245,158,11,0.2);">📄 Upload Quotation PDF</a>
+                </div>
+            {% endif %}
             <div class="projects-list">
                 {% for pid, proj in projects.items() %}
                     {# compute release percentage safely #}
@@ -1974,7 +2139,7 @@ def home():
                             <a href="/release/{{pid}}" class="small-btn green">Release Milestone</a>
                         {% endif %}
                         {% if role == "contractor" %}
-                            <a href="/quotation/{{pid}}" class="small-btn" style="background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#021124;font-weight:700;">Quotation</a>
+                            <a href="/quotation/{{pid}}" class="small-btn" style="background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#021124;font-weight:700;">Upload Quotation PDF</a>
                             <a href="/pay/{{pid}}" class="small-btn blue">Make Payment</a>
                             <a href="/request_topup/{{pid}}" class="small-btn green">Request Funds</a>
                         {% endif %}
